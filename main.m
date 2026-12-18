@@ -13,6 +13,7 @@
 #include <signal.h>
 #include <unistd.h>
 #include <errno.h>
+#include <locale.h>
 #include <stdarg.h>
 #include <string.h>
 
@@ -238,8 +239,8 @@ static NSMutableData *DecodeLicense(NSData *data, const Model *model) {
         for (unsigned i = 0; i < 5; i++) {
             Check(plain.length - cursor >= 8, @"Model does not decode SINF atoms");
             uint32_t n = BE32(p + cursor);
-            bool sizeOK =
-                (i < 3 && n == 24) || (i == 3 && (n == 88 || n == 96)) || (i == 4 && n == 264);
+            bool sizeOK = (i < 3 && n == 24) || (i == 3 && n >= 8 && (n % 8) == 0) ||
+                          (i == 4 && n == 264);
             Check(sizeOK && n <= plain.length - cursor && !memcmp(p + cursor + 4, tags[i], 4),
                   @"Model does not decode SINF atoms");
             cursor += n;
@@ -328,6 +329,14 @@ static void DerivePageKey(CCCryptorRef wrapper, const uint8_t wrapped[16], uint6
     Wipe(next, sizeof(next));
 }
 
+static bool SubtypesMatch(uint32_t a, uint32_t b) {
+    return a == b || (((a ^ b) & 0x00ffffffU) == 0 &&
+                      ((a & 0xff000000U) == 0 || (b & 0xff000000U) == 0));
+}
+static bool SupportedEncryptedCPU(uint32_t cpu) {
+    return cpu == 0x0000000c || cpu == 0x0100000c || cpu == 0x0200000c || cpu == 0x01000007 ||
+           cpu == 0x00000007;
+}
 static const uint8_t *SUPFRecords(NSData *data, uint32_t cpu, uint32_t subtype, uint64_t pages) {
     const uint8_t *b = data.bytes;
     uint64_t length = data.length;
@@ -336,7 +345,9 @@ static const uint8_t *SUPFRecords(NSData *data, uint32_t cpu, uint32_t subtype, 
     uint32_t count = BE32(b + 8);
     Check(end >= 12 && end <= length && count > 0 && count <= 32, @"Invalid SUPF header");
     uint64_t cursor = 12;
-    const uint8_t *result = NULL;
+    const uint8_t *exact = NULL, *masked = NULL;
+    uint32_t maskedPages = 0;
+    bool ambiguousMasked = false;
     for (uint32_t i = 0; i < count; i++) {
         Check(cursor <= end && end - cursor >= 4, @"Truncated SUPF architecture");
         uint64_t start = cursor + 4, stop = start + BE32(b + cursor);
@@ -346,27 +357,44 @@ static const uint8_t *SUPFRecords(NSData *data, uint32_t cpu, uint32_t subtype, 
         uint32_t n = BE32(b + payload);
         uint64_t keys = payload + 4;
         Check((uint64_t)n * 32 == stop - keys, @"Invalid SUPF page table");
-        if (BE32(b + start) == cpu && BE32(b + start + 4) == subtype) {
-            Check(!result, @"Duplicate SUPF architecture");
+        uint32_t entryCPU = BE32(b + start), entrySubtype = BE32(b + start + 4);
+        if (entryCPU == cpu && entrySubtype == subtype) {
+            Check(!exact, @"Duplicate SUPF architecture");
             Check(n == pages, @"SUPF page count does not match Mach-O encryption range");
-            result = b + keys;
+            exact = b + keys;
+        } else if (entryCPU == cpu && SubtypesMatch(entrySubtype, subtype)) {
+            if (masked)
+                ambiguousMasked = true;
+            else {
+                masked = b + keys;
+                maskedPages = n;
+            }
         }
         cursor = stop;
     }
-    Check(cursor == end && result, @"SUPF has no matching architecture");
-    return result;
+    Check(cursor == end, @"Invalid SUPF header");
+    if (exact)
+        return exact;
+    if (masked) {
+        Check(!ambiguousMasked, @"Duplicate SUPF architecture");
+        Check(maskedPages == pages, @"SUPF page count does not match Mach-O encryption range");
+        return masked;
+    }
+    return NULL;
 }
 
-static void HashRange(int fd, uint64_t offset, uint64_t size, uint8_t type, uint8_t out[48]) {
+static void HashRange(int fd, uint64_t offset, uint64_t size, uint8_t type, uint8_t out[64]) {
     union {
         CC_SHA1_CTX s1;
         CC_SHA256_CTX s256;
-        CC_SHA512_CTX s384;
+        CC_SHA512_CTX s512;
     } ctx;
     if (type == 1)
         CC_SHA1_Init(&ctx.s1);
     else if (type == 4)
-        CC_SHA384_Init(&ctx.s384);
+        CC_SHA384_Init(&ctx.s512);
+    else if (type == 5)
+        CC_SHA512_Init(&ctx.s512);
     else
         CC_SHA256_Init(&ctx.s256);
     uint8_t buffer[BufferBytes];
@@ -376,7 +404,9 @@ static void HashRange(int fd, uint64_t offset, uint64_t size, uint8_t type, uint
         if (type == 1)
             CC_SHA1_Update(&ctx.s1, buffer, (CC_LONG)n);
         else if (type == 4)
-            CC_SHA384_Update(&ctx.s384, buffer, (CC_LONG)n);
+            CC_SHA384_Update(&ctx.s512, buffer, (CC_LONG)n);
+        else if (type == 5)
+            CC_SHA512_Update(&ctx.s512, buffer, (CC_LONG)n);
         else
             CC_SHA256_Update(&ctx.s256, buffer, (CC_LONG)n);
         offset += n;
@@ -385,7 +415,9 @@ static void HashRange(int fd, uint64_t offset, uint64_t size, uint8_t type, uint
     if (type == 1)
         CC_SHA1_Final(out, &ctx.s1);
     else if (type == 4)
-        CC_SHA384_Final(out, &ctx.s384);
+        CC_SHA384_Final(out, &ctx.s512);
+    else if (type == 5)
+        CC_SHA512_Final(out, &ctx.s512);
     else
         CC_SHA256_Final(out, &ctx.s256);
 }
@@ -425,16 +457,26 @@ static void VerifySignature(int fd, Slice slice, uint32_t sigOffset, uint32_t si
             header = 48;
             Check(length >= header && BE32(d + 44) == 0, @"Scattered CodeDirectory unsupported");
         }
+        if (version >= 0x20200)
+            header = 52;
         if (version >= 0x20300) {
             header = 64;
             Check(length >= header, @"Truncated extended CodeDirectory");
             if (!limit)
                 limit = BE64(d + 56);
         }
+        if (version >= 0x20400)
+            header = 88;
+        if (version >= 0x20500)
+            header = 96;
+        if (version >= 0x20600)
+            header = 108;
+        Check(length >= header, @"Truncated extended CodeDirectory");
         uint64_t hashes = BE32(d + 16), slots = BE32(d + 28),
                  cryptEnd = (uint64_t)cryptOffset + cryptSize;
         uint8_t hashSize = d[36], type = d[37], shift = d[39];
-        unsigned expected = type == 1 ? 20 : type == 2 ? 32 : type == 3 ? 20 : type == 4 ? 48 : 0;
+        unsigned expected = type == 1 ? 20 : type == 2 ? 32 : type == 3 ? 20 : type == 4 ? 48 :
+                            type == 5 ? 64 : 0;
         Check(expected && hashSize == expected && shift <= 30,
               @"Unsupported CodeDirectory hash geometry");
         Check(limit >= cryptEnd && limit <= slice.size,
@@ -446,7 +488,7 @@ static void VerifySignature(int fd, Slice slice, uint32_t sigOffset, uint32_t si
         uint64_t first = cryptOffset / page, last = (cryptEnd + page - 1) / page;
         Check(last <= slots, @"CodeDirectory range overflow");
         for (uint64_t slot = first; slot < last; slot++) {
-            uint8_t actual[48];
+            uint8_t actual[64];
             uint64_t start = slot * page, size = MIN(page, limit - start);
             HashRange(fd, slice.base + start, size, type, actual);
             Check(!memcmp(actual, d + hashes + slot * hashSize, hashSize),
@@ -492,16 +534,22 @@ static void DecryptSlice(int fd, Slice slice, NSString *member, NSDictionary *li
     uint8_t header[32];
     Check(slice.size >= 28, @"Truncated Mach-O slice");
     ReadAt(fd, header, (size_t)MIN(slice.size, 32), slice.base);
-    uint32_t magic = LE32(header);
-    bool is64 = magic == 0xfeedfacf;
-    Check(is64 || magic == 0xfeedface, @"Unsupported Mach-O byte order");
+    if (slice.base != 0 && memcmp(header, "!<arch>\n", 8) == 0)
+        return;
+    uint32_t le = LE32(header), be = BE32(header);
+    bool big = be == 0xfeedface || be == 0xfeedfacf;
+    bool little = le == 0xfeedface || le == 0xfeedfacf;
+    Check(little || big, @"Unsupported Mach-O byte order");
+    bool is64 = (big ? be : le) == 0xfeedfacf;
     size_t headerBytes = is64 ? 32 : 28;
-    uint32_t count = LE32(header + 16), commandBytes = LE32(header + 20);
+    uint32_t count = big ? BE32(header + 16) : LE32(header + 16);
+    uint32_t commandBytes = big ? BE32(header + 20) : LE32(header + 20);
     Check(commandBytes <= 4U * 1024 * 1024 && headerBytes <= slice.size &&
               commandBytes <= slice.size - headerBytes && count <= commandBytes / 8,
           @"Invalid Mach-O load commands");
-    uint32_t cpu = LE32(header + 4), subtype = LE32(header + 8);
-    Check(slice.base == 0 || (slice.cpu == cpu && slice.subtype == subtype),
+    uint32_t cpu = big ? BE32(header + 4) : LE32(header + 4);
+    uint32_t subtype = big ? BE32(header + 8) : LE32(header + 8);
+    Check(slice.base == 0 || (slice.cpu == cpu && SubtypesMatch(slice.subtype, subtype)),
           @"Fat architecture does not match Mach-O slice");
     slice.cpu = cpu;
     slice.subtype = subtype;
@@ -513,29 +561,31 @@ static void DecryptSlice(int fd, Slice slice, NSString *member, NSDictionary *li
     size_t cursor = 0;
     for (uint32_t i = 0; i < count; i++) {
         Check(cursor <= commandBytes && commandBytes - cursor >= 8, @"Truncated Mach-O command");
-        uint32_t cmd = LE32(b + cursor), size = LE32(b + cursor + 4);
+        uint32_t cmd = big ? BE32(b + cursor) : LE32(b + cursor);
+        uint32_t size = big ? BE32(b + cursor + 4) : LE32(b + cursor + 4);
         Check(size >= 8 && size <= commandBytes - cursor, @"Invalid Mach-O command size");
         if (cmd == 0x21 || cmd == 0x2c) {
             Check(!hasEncryption && size >= (cmd == 0x2c ? 24U : 20U),
                   @"Invalid encryption command");
             hasEncryption = true;
-            cryptOffset = LE32(b + cursor + 8);
-            cryptSize = LE32(b + cursor + 12);
-            cryptID = LE32(b + cursor + 16);
+            cryptOffset = big ? BE32(b + cursor + 8) : LE32(b + cursor + 8);
+            cryptSize = big ? BE32(b + cursor + 12) : LE32(b + cursor + 12);
+            cryptID = big ? BE32(b + cursor + 16) : LE32(b + cursor + 16);
             idOffset = headerBytes + cursor + 16;
         }
         if (cmd == 0x1d) {
             Check(!hasSignature && size >= 16, @"Invalid signature command");
             hasSignature = true;
-            sigOffset = LE32(b + cursor + 8);
-            sigSize = LE32(b + cursor + 12);
+            sigOffset = big ? BE32(b + cursor + 8) : LE32(b + cursor + 8);
+            sigSize = big ? BE32(b + cursor + 12) : LE32(b + cursor + 12);
         }
         cursor += size;
     }
     Check(cursor == commandBytes, @"Mach-O commands do not fill declared size");
     if (!hasEncryption || cryptID == 0)
         return;
-    Check(cryptID == 1 && (slice.cpu == 0x0100000c || slice.cpu == 0x0200000c),
+    Check(!big, @"Unsupported encrypted Mach-O byte order: %@", member);
+    Check(cryptID == 1 && SupportedEncryptedCPU(slice.cpu),
           @"Unsupported encrypted Mach-O architecture/scheme: %@", member);
     Check(cryptSize > 0 && cryptOffset % PageBytes == 0 && cryptSize % PageBytes == 0 &&
               cryptOffset <= slice.size && cryptSize <= slice.size - cryptOffset &&
@@ -545,12 +595,14 @@ static void DecryptSlice(int fd, Slice slice, NSString *member, NSDictionary *li
     NSString *base =
         [[member.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"SC_Info"]
             stringByAppendingPathComponent:member.lastPathComponent];
-    NSData *supf = supfs[[base stringByAppendingString:@".v5.supf"]];
-    if (!supf)
-        supf = supfs[[base stringByAppendingString:@".supf"]];
-    Check(supf != nil, @"Missing SUPF for %@", member);
+    NSData *v5 = supfs[[base stringByAppendingString:@".v5.supf"]];
+    NSData *legacy = supfs[[base stringByAppendingString:@".supf"]];
+    Check(v5 != nil || legacy != nil, @"Missing SUPF for %@", member);
     uint64_t pages = cryptSize / PageBytes;
-    const uint8_t *records = SUPFRecords(supf, slice.cpu, slice.subtype, pages);
+    const uint8_t *records = v5 ? SUPFRecords(v5, slice.cpu, slice.subtype, pages) : NULL;
+    if (!records && legacy)
+        records = SUPFRecords(legacy, slice.cpu, slice.subtype, pages);
+    Check(records != NULL, @"SUPF has no matching architecture");
     NSMutableData *mask = LicenseFor(member, licenses);
     VerifySignature(fd, slice, sigOffset, sigSize, cryptOffset, cryptSize, totals);
     static const uint8_t fixed[16] = {0xf5, 0x88, 0xff, 0xe1, 0x89, 0xf9, 0x89, 0xf8,
@@ -589,9 +641,14 @@ static void DecryptSlice(int fd, Slice slice, NSString *member, NSDictionary *li
 }
 
 static bool IsMachO(const uint8_t *p, size_t n) {
-    if (n < 4)
+    if (n < 28)
         return false;
     uint32_t le = LE32(p), be = BE32(p);
+    if (be == 0xcafebabe) {
+        uint16_t minor = BE16(p + 4), major = BE16(p + 6);
+        if (major >= 45 && major <= 100 && (minor <= 3 || minor == 0xffff))
+            return false;
+    }
     return le == 0xfeedface || le == 0xfeedfacf || be == 0xfeedface || be == 0xfeedfacf ||
            le == 0xcafebabe || le == 0xcafebabf || be == 0xcafebabe || be == 0xcafebabf;
 }
@@ -639,6 +696,10 @@ static struct archive *OpenZIP(int fd) {
     Check(a != NULL, @"Cannot allocate ZIP reader");
     archive_read_support_filter_none(a);
     archive_read_support_format_zip(a);
+    if (archive_read_set_format_option(a, "zip", "hdrcharset", "UTF-8") != ARCHIVE_OK) {
+        archive_read_free(a);
+        Fail(@"Cannot configure ZIP reader");
+    }
     if (archive_read_open_fd(a, fd, BufferBytes) != ARCHIVE_OK) {
         NSString *error = @(archive_error_string(a) ? archive_error_string(a) : "ZIP open failed");
         archive_read_free(a);
@@ -650,6 +711,7 @@ static NSString *EntryPath(struct archive_entry *entry) {
     const char *raw = archive_entry_pathname_utf8(entry);
     Check(raw != NULL, @"ZIP contains a non-UTF-8 path");
     NSString *path = @(raw);
+    Check(path != nil, @"ZIP contains a non-UTF-8 path");
     Check(path.length && path.length <= 4096 && ![path hasPrefix:@"/"] &&
               [path rangeOfString:@"\\"].location == NSNotFound,
           @"Unsafe ZIP path");
@@ -793,6 +855,8 @@ static Totals DecryptArchive(NSString *input, NSString *output, const Model *mod
         Check(writer != NULL, @"Cannot allocate ZIP writer");
         Check(archive_write_set_format_zip(writer) == ARCHIVE_OK &&
                   archive_write_set_format_option(writer, "zip", "compression", "deflate") ==
+                      ARCHIVE_OK &&
+                  archive_write_set_format_option(writer, "zip", "hdrcharset", "UTF-8") ==
                       ARCHIVE_OK,
               @"Cannot configure ZIP writer");
         Check(archive_write_open_fd(writer, outputFD) == ARCHIVE_OK, @"Cannot open ZIP output");
@@ -813,6 +877,8 @@ static Totals DecryptArchive(NSString *input, NSString *output, const Model *mod
                     Check(archive_write_header(writer, entry) == ARCHIVE_OK,
                           @"ZIP header write failed");
                     Check(archive_read_data_skip(reader) == ARCHIVE_OK, @"ZIP skip failed");
+                    Check(archive_write_finish_entry(writer) == ARCHIVE_OK,
+                          @"Cannot finish ZIP entry");
                     continue;
                 }
                 size_t prefix = 0;
@@ -859,7 +925,7 @@ static Totals DecryptArchive(NSString *input, NSString *output, const Model *mod
             }
         }
         Check(status == ARCHIVE_EOF, @"ZIP read failed: %s", archive_error_string(reader));
-        Check(totals.images > 0, @"No encrypted ARM64 images found");
+        Check(totals.images > 0, @"No encrypted Mach-O images found");
         struct stat final;
         Check(fstat(inputFD, &final) == 0 && Unchanged(initial, final),
               @"Input IPA changed during processing");
@@ -928,6 +994,8 @@ int main(int argc, const char *argv[]) {
     @autoreleasepool {
         Model model = {0};
         int result = 1;
+        if (!setlocale(LC_CTYPE, "UTF-8"))
+            setlocale(LC_CTYPE, "");
         signal(SIGINT, Cancel);
         signal(SIGTERM, Cancel);
         umask(077);
